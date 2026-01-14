@@ -1,0 +1,174 @@
+const express = require('express');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const nodemailer = require('nodemailer');
+const app = express();
+
+app.use(express.json());
+
+// Connect to MongoDB
+mongoose.connect('mongodb://localhost:27017/friendshipDB', { useNewUrlParser: true, useUnifiedTopology: true });
+
+// User Schema
+const userSchema = new mongoose.Schema({
+  name: String,
+  email: { type: String, unique: true },
+  password: String,
+  interests: [String],
+  invitedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  friends: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }]
+});
+const User = mongoose.model('User', userSchema);
+
+// Invite Schema
+const inviteSchema = new mongoose.Schema({
+  email: String,
+  token: String,
+  invitedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  expiresAt: Date
+});
+const Invite = mongoose.model('Invite', inviteSchema);
+
+// Email transporter (configure with your SMTP)
+const transporter = nodemailer.createTransporter({
+  service: 'gmail',
+  auth: { user: 'your-email@gmail.com', pass: 'your-password' }
+});
+
+// Generate invite
+app.post('/generate-invite', async (req, res) => {
+  const { email, userId } = req.body;
+  const token = jwt.sign({ email }, 'secret-key', { expiresIn: '7d' });
+  const invite = new Invite({ email, token, invitedBy: userId, expiresAt: new Date(Date.now() + 7*24*60*60*1000) });
+  await invite.save();
+  
+  // Send email
+  transporter.sendMail({
+    from: 'your-email@gmail.com',
+    to: email,
+    subject: 'Join our Friendship Site!',
+    text: `Click here to sign up: http://localhost:3000/signup?token=${token}`
+  });
+  
+  res.send('Invite sent');
+});
+
+// Sign up via invite
+app.post('/signup', async (req, res) => {
+  const { token, name, password, interests } = req.body;
+  try {
+    const decoded = jwt.verify(token, 'secret-key');
+    const invite = await Invite.findOne({ token, email: decoded.email });
+    if (!invite || invite.expiresAt < new Date()) return res.status(400).send('Invalid or expired invite');
+    
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const user = new User({ name, email: decoded.email, password: hashedPassword, interests, invitedBy: invite.invitedBy });
+    await user.save();
+    
+    // Add as friend to inviter
+    await User.findByIdAndUpdate(invite.invitedBy, { $push: { friends: user._id } });
+    await User.findByIdAndUpdate(user._id, { $push: { friends: invite.invitedBy } });
+    
+    await Invite.deleteOne({ _id: invite._id });
+    res.send('User created and linked as friends');
+  } catch (err) {
+    res.status(400).send('Error');
+  }
+});
+
+// Login
+app.post('/login', async (req, res) => {
+  const { email, password } = req.body;
+  const user = await User.findOne({ email });
+  if (!user || !await bcrypt.compare(password, user.password)) return res.status(400).send('Invalid credentials');
+  
+  const token = jwt.sign({ id: user._id }, 'secret-key');
+  res.send({ token });
+});
+
+// Get friends
+app.get('/friends', async (req, res) => {
+  const token = req.headers.authorization.split(' ')[1];
+  const decoded = jwt.verify(token, 'secret-key');
+  const user = await User.findById(decoded.id).populate('friends');
+  res.send(user.friends);
+});
+
+app.listen(3000, () => console.log('Server running on port 3000'));
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Friendship Website</title>
+</head>
+<body>
+  <h1>Friendship Site</h1>
+  <div id="auth">
+    <button id="loginBtn">Login</button>
+    <button id="signupBtn">Sign Up (via Invite)</button>
+  </div>
+  <div id="dashboard" style="display:none;">
+    <h2>Your Friends</h2>
+    <ul id="friendsList"></ul>
+    <input id="inviteEmail" placeholder="Friend's Email">
+    <button id="inviteBtn">Send Invite</button>
+  </div>
+  <script src="script.js"></script>
+</body>
+</html>
+
+const apiUrl = 'http://localhost:3000';
+let token = localStorage.getItem('token');
+
+document.getElementById('loginBtn').addEventListener('click', () => {
+  const email = prompt('Email:');
+  const password = prompt('Password:');
+  fetch(`${apiUrl}/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password })
+  }).then(res => res.json()).then(data => {
+    token = data.token;
+    localStorage.setItem('token', token);
+    showDashboard();
+  });
+});
+
+document.getElementById('signupBtn').addEventListener('click', () => {
+  const urlParams = new URLSearchParams(window.location.search);
+  const token = urlParams.get('token');
+  if (!token) return alert('Invalid invite link');
+  
+  const name = prompt('Name:');
+  const password = prompt('Password:');
+  const interests = prompt('Interests (comma-separated):').split(',');
+  fetch(`${apiUrl}/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, name, password, interests })
+  }).then(res => res.text()).then(alert);
+});
+
+document.getElementById('inviteBtn').addEventListener('click', () => {
+  const email = document.getElementById('inviteEmail').value;
+  fetch(`${apiUrl}/generate-invite`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+    body: JSON.stringify({ email, userId: jwt.decode(token).id })
+  }).then(res => res.text()).then(alert);
+});
+
+function showDashboard() {
+  document.getElementById('auth').style.display = 'none';
+  document.getElementById('dashboard').style.display = 'block';
+  fetch(`${apiUrl}/friends`, {
+    headers: { 'Authorization': `Bearer ${token}` }
+  }).then(res => res.json()).then(friends => {
+    const list = document.getElementById('friendsList');
+    list.innerHTML = friends.map(f => `<li>${f.name} - ${f.interests.join(', ')}</li>`).join('');
+  });
+}
+
+if (token) showDashboard();
